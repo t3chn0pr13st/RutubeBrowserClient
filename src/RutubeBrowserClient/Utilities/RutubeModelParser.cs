@@ -96,8 +96,11 @@ internal static class RutubeModelParser
             Title = JsonLookup.String(root, "title", "name") ?? "",
             Description = JsonLookup.String(root, "description") ?? "",
             CategoryId = JsonLookup.String(root, "category_id", "category"),
-            Visibility = string.Equals(JsonLookup.String(root, "access_status"), "private", StringComparison.OrdinalIgnoreCase)
-                || (JsonLookup.Bool(root, "is_hidden", "hidden") ?? false)
+            // is_hidden is the video's visibility. access_status also gates
+            // live startup and can remain "private" on a PUBLIC waiting stream.
+            // Only use the legacy field when explicit visibility is absent.
+            Visibility = (JsonLookup.Bool(root, "is_hidden", "hidden") ??
+                string.Equals(JsonLookup.String(root, "access_status"), "private", StringComparison.OrdinalIgnoreCase))
                     ? RutubeLiveVisibility.LinkOnly
                     : RutubeLiveVisibility.Public,
             Status = MapStatus(providerStatus),

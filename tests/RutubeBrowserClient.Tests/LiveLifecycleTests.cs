@@ -5,6 +5,40 @@ namespace RutubeBrowserClient.Tests;
 
 public sealed class LiveLifecycleTests
 {
+    [Theory]
+    [InlineData("false", "private", RutubeLiveVisibility.Public)]
+    [InlineData("false", "public", RutubeLiveVisibility.Public)]
+    [InlineData("true", "private", RutubeLiveVisibility.LinkOnly)]
+    [InlineData("true", "public", RutubeLiveVisibility.LinkOnly)]
+    public async Task Explicit_video_visibility_is_independent_of_live_start_access(
+        string hidden, string accessStatus, RutubeLiveVisibility expected)
+    {
+        var handler = new RecordingHandler((_, _) => Task.FromResult(TestData.Json($$"""
+            {"video":"live-100","stream_status":"wait","is_hidden":{{hidden}},"access_status":"{{accessStatus}}"}
+            """)));
+        await using var client = TestData.Client(handler);
+
+        var stream = await client.Live.GetAsync("live-100");
+
+        Assert.Equal(expected, stream.Visibility);
+        Assert.Equal(RutubeLiveStreamStatus.Waiting, stream.Status);
+        Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+    }
+
+    [Theory]
+    [InlineData("private", RutubeLiveVisibility.LinkOnly)]
+    [InlineData("public", RutubeLiveVisibility.Public)]
+    public async Task Legacy_access_visibility_is_used_only_when_hidden_is_absent(
+        string accessStatus, RutubeLiveVisibility expected)
+    {
+        var handler = new RecordingHandler((_, _) => Task.FromResult(TestData.Json($$"""
+            {"video":"live-100","stream_status":"wait","access_status":"{{accessStatus}}"}
+            """)));
+        await using var client = TestData.Client(handler);
+        Assert.Equal(expected, (await client.Live.GetAsync("live-100")).Visibility);
+    }
+
     [Fact]
     public async Task Create_sends_frozen_contract_fields_and_returns_redacted_ingest()
     {
