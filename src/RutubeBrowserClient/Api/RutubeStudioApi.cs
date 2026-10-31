@@ -14,10 +14,12 @@ internal sealed partial class RutubeStudioApi : IDisposable
     private readonly HttpClient _apiClient;
     private readonly HttpClient _uploadClient;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private long _tokenRevision;
 
     public RutubeStudioApi(RutubeSession session, RutubeClientOptions options, Func<CancellationToken, Task> persist)
     {
         _session = session;
+        RutubeSessionSerializer.Normalize(_session);
         _options = options;
         _persist = persist;
         _apiClient = new HttpClient(options.ApiHttpMessageHandlerFactory?.Invoke() ?? CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan };
@@ -133,13 +135,18 @@ internal sealed partial class RutubeStudioApi : IDisposable
         string? clientReference,
         CancellationToken cancellationToken)
     {
+        var refreshAttempted = false;
         if (_session.AccessTokenExpiresAt is { } expiresAt
             && expiresAt <= _options.TimeProvider.GetUtcNow() + _options.TokenExpirySkew)
-            await TryRefreshAsync(cancellationToken).ConfigureAwait(false);
+        {
+            refreshAttempted = true;
+            await TryRefreshAsync(Interlocked.Read(ref _tokenRevision), cancellationToken).ConfigureAwait(false);
+        }
 
         for (var attempt = 0; attempt < 2; attempt++)
         {
             using var request = requestFactory();
+            var requestTokenRevision = Interlocked.Read(ref _tokenRevision);
             ApplySession(request);
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeout);
@@ -157,9 +164,17 @@ internal sealed partial class RutubeStudioApi : IDisposable
 
             using (response)
             {
-                CaptureSetCookies(response);
-                if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0 && await TryRefreshAsync(cancellationToken).ConfigureAwait(false))
-                    continue;
+                CaptureSetCookies(response, request.RequestUri!);
+                // Rutube's visitor endpoint uses 403 for an expired browser JWT.
+                // Never reinterpret a forbidden live mutation as authentication.
+                var rejectedAuthentication = response.StatusCode == HttpStatusCode.Unauthorized ||
+                    response.StatusCode == HttpStatusCode.Forbidden && operation == "identity.get" && request.Method == HttpMethod.Get;
+                if (rejectedAuthentication && attempt == 0 && !refreshAttempted)
+                {
+                    refreshAttempted = true;
+                    if (await TryRefreshAsync(requestTokenRevision, cancellationToken).ConfigureAwait(false))
+                        continue;
+                }
 
                 var body = await ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
@@ -204,31 +219,80 @@ internal sealed partial class RutubeStudioApi : IDisposable
         }
     }
 
-    private async Task<bool> TryRefreshAsync(CancellationToken cancellationToken)
+    private async Task<bool> TryRefreshAsync(long expectedRevision, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(_session.RefreshToken)) return false;
         await _refreshLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using var request = CreateJsonRequest(HttpMethod.Post, Studio(_options.RefreshTokenPath), new { refresh = _session.RefreshToken });
+            if (Interlocked.Read(ref _tokenRevision) != expectedRevision) return true;
+            var rootRelative = _options.RefreshTokenPath.StartsWith('/');
+            var uri = rootRelative
+                ? new Uri(new Uri(_options.StudioBaseUrl), _options.RefreshTokenPath)
+                : Studio(_options.RefreshTokenPath);
+            // The browser's Multipass refresh is a cookie-authenticated empty
+            // POST, not the obsolete /api/auth/token/refresh JSON contract.
+            using var request = rootRelative
+                ? CreateRequest(HttpMethod.Post, uri)
+                : CreateJsonRequest(HttpMethod.Post, uri, new { refresh = _session.RefreshToken });
+            if (rootRelative) request.Content = new StringContent("", Encoding.UTF8, "application/json");
             ApplyCookiesAndHeaders(request, includeAuthorization: false);
-            using var response = await _apiClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            var body = await ReadLimitedAsync(response.Content, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) return false;
+            if (rootRelative && !_session.Cookies.Any(x => x.Name == "refreshToken" && !x.IsExpired))
+            {
+                var cookies = request.Headers.TryGetValues("Cookie", out var values) ? string.Join("; ", values) + "; " : "";
+                request.Headers.Remove("Cookie");
+                request.Headers.TryAddWithoutValidation("Cookie", cookies + "refreshToken=" + _session.RefreshToken);
+            }
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(_options.RequestTimeout);
+            using var response = await _apiClient.SendAsync(request, timeoutCts.Token).ConfigureAwait(false);
+            var body = await ReadLimitedAsync(response.Content, timeoutCts.Token).ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ||
+                rootRelative && response.StatusCode == HttpStatusCode.BadRequest) return false;
+            if (!response.IsSuccessStatusCode) throw CreateApiException("auth.refresh", response, body);
+            var capturedCookies = CaptureSetCookies(response, request.RequestUri!);
+            // Multipass response tokens can have a different lifetime/audience
+            // from the browser JWT. Set-Cookie is authoritative for browser auth.
+            // Persist rotation before parsing the optional response body.
+            if (capturedCookies.Contains("jwt") || capturedCookies.Contains("refreshToken"))
+                await _persist(cancellationToken).ConfigureAwait(false);
+            if (capturedCookies.Contains("jwt") && !string.IsNullOrWhiteSpace(_session.AccessToken))
+            {
+                Interlocked.Increment(ref _tokenRevision);
+                return true;
+            }
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
             var access = JsonLookup.String(doc.RootElement, "access", "access_token", "token");
-            if (string.IsNullOrWhiteSpace(access)) return false;
+            if (string.IsNullOrWhiteSpace(access))
+                throw new RutubeApiException("auth.refresh", response.StatusCode, "missing_access_token", "Rutube refresh response did not contain an access token.");
             _session.AccessToken = access;
             _session.RefreshToken = JsonLookup.String(doc.RootElement, "refresh", "refresh_token") ?? _session.RefreshToken;
+            _session.AccessTokenExpiresAtUnix = null;
             var expires = JsonLookup.String(doc.RootElement, "expires_at", "access_expires_at");
             if (long.TryParse(expires, out var unix)) _session.AccessTokenExpiresAtUnix = unix;
             else if (long.TryParse(JsonLookup.String(doc.RootElement, "expires_in"), out var seconds))
                 _session.AccessTokenExpiresAtUnix = _options.TimeProvider.GetUtcNow().AddSeconds(seconds).ToUnixTimeSeconds();
-            CaptureSetCookies(response);
+            // Keep cookie-only exports usable after a restart, including when
+            // an expired jwt cookie was retained in the original portable file.
+            foreach (var cookie in _session.Cookies.Where(x => x.Name == "jwt"))
+            {
+                cookie.Value = _session.AccessToken;
+                cookie.ExpiresAtUnix = _session.AccessTokenExpiresAtUnix;
+            }
+            foreach (var cookie in _session.Cookies.Where(x => x.Name == "refreshToken"))
+                cookie.Value = _session.RefreshToken!;
             await _persist(cancellationToken).ConfigureAwait(false);
+            Interlocked.Increment(ref _tokenRevision);
             return true;
         }
-        catch (Exception ex) when (ex is HttpRequestException or JsonException) { return false; }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException)
+        {
+            throw new RutubeApiException("auth.refresh", null, "transport", "Rutube token refresh did not return a definitive response.", innerException: ex);
+        }
+        catch (JsonException ex)
+        {
+            throw new RutubeApiException("auth.refresh", HttpStatusCode.OK, "invalid_json", "Rutube token refresh returned invalid JSON.", innerException: ex);
+        }
         finally { _refreshLock.Release(); }
     }
 
@@ -288,22 +352,40 @@ internal sealed partial class RutubeStudioApi : IDisposable
         }
     }
 
-    private void CaptureSetCookies(HttpResponseMessage response)
+    private HashSet<string> CaptureSetCookies(HttpResponseMessage response, Uri requestUri)
     {
-        if (!response.Headers.TryGetValues("Set-Cookie", out var values)) return;
+        HashSet<string> captured = new(StringComparer.Ordinal);
+        if (!response.Headers.TryGetValues("Set-Cookie", out var values)) return captured;
         foreach (var header in values)
         {
-            var first = header.Split(';', 2)[0];
-            var equals = first.IndexOf('=');
-            if (equals <= 0) continue;
-            var name = first[..equals].Trim();
-            var value = first[(equals + 1)..].Trim();
-            var existing = _session.Cookies.FirstOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
-            if (existing is null)
-                _session.Cookies.Add(new RutubeCookie { Name = name, Value = value, Domain = ".rutube.ru", Path = "/", Secure = true });
-            else existing.Value = value;
-            if (name.Contains("csrf", StringComparison.OrdinalIgnoreCase)) _session.CsrfToken = value;
+            var parsed = new CookieContainer();
+            try { parsed.SetCookies(requestUri, header); }
+            catch (CookieException) { continue; }
+            foreach (Cookie cookie in parsed.GetAllCookies())
+            {
+                var existing = _session.Cookies.FirstOrDefault(x => x.Name == cookie.Name &&
+                    x.Domain.TrimStart('.').Equals(cookie.Domain.TrimStart('.'), StringComparison.OrdinalIgnoreCase) && x.Path == cookie.Path);
+                if (existing is null)
+                {
+                    existing = new RutubeCookie { Name = cookie.Name, Value = cookie.Value, Domain = cookie.Domain, Path = cookie.Path };
+                    _session.Cookies.Add(existing);
+                }
+                existing.Value = cookie.Value;
+                existing.ExpiresAtUnix = cookie.Expires == DateTime.MinValue
+                    ? null : new DateTimeOffset(cookie.Expires.ToUniversalTime()).ToUnixTimeSeconds();
+                existing.Secure = cookie.Secure;
+                existing.HttpOnly = cookie.HttpOnly;
+                captured.Add(cookie.Name);
+                if (cookie.Name == "jwt")
+                {
+                    _session.AccessToken = cookie.Value;
+                    _session.AccessTokenExpiresAtUnix = existing.ExpiresAtUnix;
+                }
+                if (cookie.Name == "refreshToken") _session.RefreshToken = cookie.Value;
+                if (cookie.Name.Contains("csrf", StringComparison.OrdinalIgnoreCase)) _session.CsrfToken = cookie.Value;
+            }
         }
+        return captured;
     }
 
     private static async Task<string> ReadLimitedAsync(HttpContent content, CancellationToken cancellationToken)

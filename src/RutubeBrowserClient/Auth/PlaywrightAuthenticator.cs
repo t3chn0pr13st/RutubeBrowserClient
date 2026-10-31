@@ -165,6 +165,7 @@ public sealed class PlaywrightAuthenticator : IInteractiveAuthenticator
             session.RefreshToken = FindToken(storage, "refresh");
         }
         catch { }
+        RutubeSessionSerializer.Normalize(session);
         return session;
     }
 

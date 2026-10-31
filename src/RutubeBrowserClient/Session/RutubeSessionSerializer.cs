@@ -49,5 +49,13 @@ public static class RutubeSessionSerializer
         session.Cookies ??= [];
         session.LocalStorage ??= new Dictionary<string, string>(StringComparer.Ordinal);
         session.Cookies.RemoveAll(x => string.IsNullOrWhiteSpace(x.Name) || string.IsNullOrWhiteSpace(x.Domain));
+        // Older portable exports contain only browser cookies, not typed token
+        // fields. Recover the refresh credential before declaring them expired.
+        var jwt = session.Cookies.FirstOrDefault(x => x.Name == "jwt" && !string.IsNullOrWhiteSpace(x.Value));
+        session.AccessToken ??= jwt?.Value;
+        if (session.AccessToken == jwt?.Value)
+            session.AccessTokenExpiresAtUnix ??= jwt?.ExpiresAtUnix;
+        session.RefreshToken ??= session.Cookies.FirstOrDefault(x =>
+            x.Name == "refreshToken" && !x.IsExpired && !string.IsNullOrWhiteSpace(x.Value))?.Value;
     }
 }

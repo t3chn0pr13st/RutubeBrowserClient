@@ -9,7 +9,7 @@ public sealed class AuthAndSessionTests
     {
         var handler = new RecordingHandler((request, _) =>
         {
-            if (request.Uri.AbsolutePath == "/api/auth/token/refresh/")
+            if (request.Uri.AbsolutePath == "/multipass/api/v3/accounts/token/")
                 return Task.FromResult(TestData.Json("{\"access\":\"new-access\",\"refresh\":\"new-refresh\"}"));
             var attempt = request.Headers.GetValueOrDefault("Authorization");
             return Task.FromResult(attempt == "Bearer access-secret"
@@ -34,7 +34,7 @@ public sealed class AuthAndSessionTests
         var session = TestData.Session();
         session.AccessTokenExpiresAtUnix = DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeSeconds();
         var handler = new RecordingHandler((request, _) => Task.FromResult(TestData.Json(
-            request.Uri.AbsolutePath == "/api/auth/token/refresh/"
+            request.Uri.AbsolutePath == "/multipass/api/v3/accounts/token/"
                 ? "{\"access\":\"fresh-access\",\"expires_in\":3600}"
                 : TestData.Fixture("identity.json"))));
         var store = new MemorySessionStore(session);
@@ -42,7 +42,7 @@ public sealed class AuthAndSessionTests
 
         await client.Identity.GetAsync();
 
-        Assert.Equal("/api/auth/token/refresh/", handler.Requests[0].Uri.AbsolutePath);
+        Assert.Equal("/multipass/api/v3/accounts/token/", handler.Requests[0].Uri.AbsolutePath);
         Assert.Equal("Bearer fresh-access", handler.Requests[1].Headers["Authorization"]);
         Assert.True(store.Session!.AccessTokenExpiresAt > DateTimeOffset.UtcNow.AddMinutes(50));
     }
@@ -69,6 +69,8 @@ public sealed class AuthAndSessionTests
         var calls = 0;
         var handler = new RecordingHandler((request, _) =>
         {
+            if (request.Uri.AbsolutePath == "/multipass/api/v3/accounts/token/")
+                return Task.FromResult(TestData.Json("{}", HttpStatusCode.Unauthorized));
             Assert.Equal("/api/v2/accounts/visitor/", request.Uri.AbsolutePath);
             calls++;
             return Task.FromResult(calls == 1

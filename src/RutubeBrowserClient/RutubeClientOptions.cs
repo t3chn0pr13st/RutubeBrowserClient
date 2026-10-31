@@ -23,7 +23,9 @@ public sealed class RutubeClientOptions
     public string StreamListPath { get; set; } = "v2/video/stream/owner/";
     public string PermanentStreamKeyPathFormat { get; set; } = "v1/video/stream/{0}/permkey/";
     public string ThumbnailPathFormat { get; set; } = "video/{0}/thumbnail/?client=vulp";
-    public string RefreshTokenPath { get; set; } = "auth/token/refresh/";
+    // Multipass lives at the Studio origin, outside /api/. Relative overrides
+    // retain the old StudioApiBaseUrl-relative behavior for custom transports.
+    public string RefreshTokenPath { get; set; } = "/multipass/api/v3/accounts/token/";
     public string CreateStreamStatusValue { get; set; } = "wait";
     public string StartAccessStatusValue { get; set; } = "public";
     public string FinishStreamStatusValue { get; set; } = "done";

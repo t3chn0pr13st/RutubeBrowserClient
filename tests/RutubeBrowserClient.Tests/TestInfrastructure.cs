@@ -38,7 +38,7 @@ internal sealed class RecordingHandler(
             .GroupBy(x => x.Key, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(x => x.Key, x => string.Join(",", x.SelectMany(v => v.Value)), StringComparer.OrdinalIgnoreCase);
         var captured = new CapturedRequest(request.Method, request.RequestUri!, body, headers, request.Content?.Headers.ContentType?.ToString());
-        Requests.Add(captured);
+        lock (Requests) Requests.Add(captured);
         return await responder(captured, cancellationToken);
     }
 }
