@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 
 namespace RutubeBrowserClient;
@@ -67,9 +68,9 @@ internal static class RutubeModelParser
         host.Equals("rutube.ru", StringComparison.OrdinalIgnoreCase) ||
         host.EndsWith(".rutube.ru", StringComparison.OrdinalIgnoreCase);
 
-    public static RutubeLiveStream Live(JsonElement root)
+    public static RutubeLiveStream Live(JsonElement response)
     {
-        root = JsonLookup.Unwrap(root);
+        var root = JsonLookup.Unwrap(response);
         var id = JsonLookup.String(root, "video_id", "stream_id", "id", "uuid", "video") ?? throw Contract("live", "stream id");
         var providerStatus = JsonLookup.String(root, "stream_status", "status", "video_status");
         JsonElement ingestElement = root;
@@ -118,10 +119,10 @@ internal static class RutubeModelParser
             // Studio has returned different spellings across front-end releases.
             // Keep the aliases narrow and numeric so a boolean "online" flag is
             // never mistaken for a viewer count.
-            CurrentViewers = NonNegative(JsonLookup.Int64(root,
-                "current_viewers", "viewers_online", "online_viewers", "viewers_count", "viewers")),
-            TotalViews = NonNegative(JsonLookup.Int64(root,
-                "hits", "views", "view_count", "views_count", "total_views"))
+            CurrentViewers = AudienceCount(root, response, id,
+                "current_viewers", "viewers_online", "online_viewers", "viewers_count", "viewers"),
+            TotalViews = AudienceCount(root, response, id,
+                "hits", "views", "view_count", "views_count", "total_views")
         };
     }
 
@@ -142,7 +143,43 @@ internal static class RutubeModelParser
         };
     }
 
-    private static long? NonNegative(long? value) => value is { } number ? Math.Max(0, number) : null;
+    // Read only the named counters of this video. A Studio envelope or
+    // embedded video may supplement an absent field if its own id matches.
+    // Never turn invalid values into a measured zero or use channel totals.
+    private static long? AudienceCount(JsonElement root, JsonElement response, string id, params string[] names)
+    {
+        long? Read(JsonElement node)
+        {
+            if (node.ValueKind != JsonValueKind.Object) return null;
+            foreach (var key in names)
+            {
+                if (!JsonLookup.TryProperty(node, key, out var value)) continue;
+                if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var count) && count >= 0)
+                    return count;
+                if (value.ValueKind == JsonValueKind.String &&
+                    long.TryParse(value.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out count))
+                    return count;
+            }
+            return null;
+        }
+
+        bool Matches(JsonElement node, params string[] keys)
+        {
+            if (node.ValueKind != JsonValueKind.Object) return false;
+            foreach (var key in keys)
+                if (JsonLookup.TryProperty(node, key, out var anchor) &&
+                    anchor.ValueKind is JsonValueKind.Number or JsonValueKind.String)
+                    return string.Equals(anchor.ToString(), id, StringComparison.OrdinalIgnoreCase);
+            return false;
+        }
+
+        if (Read(root) is { } direct) return direct;
+        foreach (var field in new[] { "video", "stream" })
+            if (root.ValueKind == JsonValueKind.Object && JsonLookup.TryProperty(root, field, out var nested) &&
+                Matches(nested, "video_id", "stream_id", "id", "uuid") && Read(nested) is { } count)
+                return count;
+        return !root.Equals(response) && Matches(response, "video_id", "stream_id") ? Read(response) : null;
+    }
 
     private static RutubeApiException Contract(string operation, string field) =>
         new(operation + ".parse", System.Net.HttpStatusCode.OK, "contract_drift", $"Rutube response did not contain {field}.");

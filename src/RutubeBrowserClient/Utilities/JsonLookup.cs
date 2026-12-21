@@ -95,7 +95,7 @@ internal static class JsonLookup
         return [];
     }
 
-    private static bool TryProperty(JsonElement element, string name, out JsonElement value)
+    internal static bool TryProperty(JsonElement element, string name, out JsonElement value)
     {
         foreach (var property in element.EnumerateObject())
             if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
