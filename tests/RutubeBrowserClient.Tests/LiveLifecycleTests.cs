@@ -106,6 +106,31 @@ public sealed class LiveLifecycleTests
     }
 
     [Fact]
+    public async Task Live_counters_can_only_be_supplemented_by_the_same_video_and_never_by_channel_stats()
+    {
+        var responses = new Queue<string>(
+        [
+            """{"video":"v","stream_status":"actual","viewers":-1,"hits":"-1","online":true}""",
+            """{"video":"v","stream_status":"actual","current_viewers":-1,"viewers":"8","hits":false,"views_count":0}""",
+            """{"data":{"video_id":"v","stream_status":"actual","current_viewers":0,"video":{"id":"v","viewers":21,"hits":"42"}}}""",
+            """{"data":{"video_id":"v","stream_status":"actual","video":{"id":"other","viewers":9,"hits":13},"owner":{"views":42}}}""",
+            """{"video_id":"v","viewers_online":6,"data":{"video":"v","stream_status":"actual","views":23}}""",
+            """{"video_id":"other","viewers_online":6,"data":{"video":"v","stream_status":"actual"}}"""
+        ]);
+        var handler = new RecordingHandler((_, _) => Task.FromResult(TestData.Json(responses.Dequeue())));
+        await using var client = TestData.Client(handler);
+        foreach (var (current, total) in new (long?, long?)[] { (null, null), (8, 0), (0, 42), (null, null), (6, 23), (null, null) })
+        {
+            var live = await client.Live.GetAsync("v");
+            Assert.Equal("v", live.Id);
+            Assert.Equal("actual", live.ProviderStatus);
+            Assert.Equal(current, live.CurrentViewers);
+            Assert.Equal(total, live.TotalViews);
+        }
+        Assert.Equal(6, handler.Requests.Count);
+    }
+
+    [Fact]
     public async Task Update_start_finish_rotate_and_delete_use_same_provider_anchor()
     {
         var handler = new RecordingHandler((request, _) =>
